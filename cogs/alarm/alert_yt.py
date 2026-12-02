@@ -14,6 +14,9 @@ from module import outbox
 YT_ALERT_TTL = 15 * 60
 YT_REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20)
 YT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+# YouTube 的 connection-allowlist-report-only 標頭已超過 13 KB，
+# 超出 aiohttp 預設的 8190 位元組上限，會讓請求在讀取標頭時直接失敗。
+YT_MAX_HEADER_FIELD_BYTES = 64 * 1024
 
 
 def parse_live_viewers(html):
@@ -69,6 +72,8 @@ class YouTubeAlertCog(commands.Cog):
                 self.video_url,
                 headers=headers,
                 timeout=YT_REQUEST_TIMEOUT,
+                max_field_size=YT_MAX_HEADER_FIELD_BYTES,
+                max_line_size=YT_MAX_HEADER_FIELD_BYTES,
             ) as response:
                 if response.status != 200:
                     logging.warning(f"⚠️ YouTube 回應狀態碼：{response.status}")
