@@ -20,7 +20,12 @@ class AutoPublishCog(commands.Cog):
             return
 
         # 忽略非伺服器訊息與系統訊息 (系統訊息無法發布)
+        # 一般使用者、Bot 與 Webhook 訊息 (message.webhook_id 不為 None) 皆為 default / reply 類型，都會處理
         if not message.guild or message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return
+
+        # 由「追蹤頻道」轉發進來的 Webhook 訊息本身就是別處發布的副本，無法再次發布
+        if message.webhook_id is not None and message.flags.is_crossposted:
             return
 
         # 讀取設定檔確認是否啟用

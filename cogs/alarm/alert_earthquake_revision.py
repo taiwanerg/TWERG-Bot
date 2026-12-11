@@ -1,6 +1,8 @@
 """Synchronize CWA/ExpTech earthquake reports and announce revisions."""
 
 import asyncio
+import base64
+import gzip
 import hashlib
 import json
 import logging
@@ -14,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -25,10 +28,29 @@ DATABASE_PATH = Path("data") / "earthquake_reports.db"
 API_DATASETS = ("E-A0015-001", "E-A0016-001")
 LOCAL_EARTHQUAKE_DATASET = "E-A0016-001"
 EXPTECH_SOURCE = "EXPTECH-V2"
-EXPTECH_ENDPOINTS = (
-    "https://api.core-tyo1.exptech.dev/api/v2/eq/report?limit=150",
-    "https://api.core-tnn1.exptech.dev/api/v2/eq/report?limit=150",
+EXPTECH_REPORT_HOSTS = (
+    "https://api.core-tyo1.exptech.dev",
+    "https://api.core-tnn1.exptech.dev",
 )
+EXPTECH_FULL_LIMIT = 150
+EXPTECH_CATCHUP_LIMIT = 20
+# eq.report.v1 單一主題 SSE：https://exptech.dev/docs/api/stream/report/
+EXPTECH_STREAM_URLS = (
+    "https://api.lb.exptech.dev/api/v1/cwa/sse/report",
+    "https://api.lb-tpe1.exptech.dev/api/v1/cwa/sse/report",
+    "https://api.lb-khh1.exptech.dev/api/v1/cwa/sse/report",
+)
+# reason 0 是 CWA 即時發布版本，尚未寫入 ExpTech 資料庫，測站與座標精度都可能與
+# 之後的資料庫版本（reason 1/2/3）不同，拿來比對只會產生假的「修訂」。
+EXPTECH_REASON_REALTIME = 0
+EXPTECH_REASON_FRESH = (1, 2)
+EXPTECH_BACKFILL_ALERT_SECONDS = 24 * 3600
+EXPTECH_CWA_WAIT_SECONDS = 30 * 60
+EXPTECH_PENDING_RETRY_SECONDS = 120
+# 伺服器每 30 秒送一次 `: ping`，超過 90 秒沒有任何資料就視為斷線。
+EXPTECH_STREAM_IDLE_TIMEOUT = 90
+EXPTECH_STREAM_DISABLED_CHECK = 60
+EXPTECH_STREAM_MAX_BUFFER = 8 * 1024 * 1024
 LOCAL_EVENT_KEY_MIGRATION = "local_event_key_version"
 LOCAL_EVENT_KEY_VERSION = "3"
 CANONICAL_STATE_MIGRATION = "canonical_state_version"
@@ -52,11 +74,18 @@ class EarthquakeRevisionAlertCog(commands.Cog):
         self._send_lock = asyncio.Lock()
         self._last_channel_send = {}
         self._last_global_send = 0.0
+        self._pending_exptech = {}
+        self._stream_queue = asyncio.Queue()
+        self._stream_tasks = []
         self._create_database()
         self.sync_reports.start()
+        self.process_pending_exptech.start()
 
     def cog_unload(self):
         self.sync_reports.cancel()
+        self.process_pending_exptech.cancel()
+        for task in self._stream_tasks:
+            task.cancel()
 
     @staticmethod
     def _load_api_key():
@@ -196,6 +225,20 @@ class EarthquakeRevisionAlertCog(commands.Cog):
         await self.bot.wait_until_ready()
         await self._run_sync_cycle(send_alerts=False, log_changes=False)
         logging.info("🔄 [地震報告更新] 啟動基準同步完成；將於每天 08:00、20:00 開始偵測修正。")
+        if not self._stream_tasks:
+            self._stream_tasks = [
+                asyncio.create_task(self._exptech_stream_loop()),
+                asyncio.create_task(self._exptech_stream_worker()),
+            ]
+
+    @tasks.loop(seconds=EXPTECH_PENDING_RETRY_SECONDS)
+    async def process_pending_exptech(self):
+        if self._pending_exptech:
+            await self._process_pending_exptech()
+
+    @process_pending_exptech.before_loop
+    async def before_process_pending_exptech(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(name="sync_earthquake_reports", description="（限管理員）手動抓取並更新地震報告資料")
     @app_commands.guild_only()
@@ -314,13 +357,12 @@ class EarthquakeRevisionAlertCog(commands.Cog):
                 result["delivery"] = {"sent": 0, "guilds": 0}
             return result
 
-    async def _sync_all_reports(self, *, include_exptech=False, log_changes=True):
+    async def _fetch_cwa_reports(self):
         cwa_results = await asyncio.gather(
             *(self._fetch_dataset(dataset) for dataset in API_DATASETS),
             return_exceptions=True,
         )
         errors = []
-        providers_ok = set()
         cwa_reports = []
         for dataset, result in zip(API_DATASETS, cwa_results):
             if isinstance(result, Exception):
@@ -328,8 +370,12 @@ class EarthquakeRevisionAlertCog(commands.Cog):
                 logging.error("❌ [地震報告更新] %s", message)
                 errors.append(message)
             else:
-                providers_ok.add("cwa")
                 cwa_reports.extend((dataset, report) for report in result)
+        return cwa_reports, errors, len(errors) < len(API_DATASETS)
+
+    async def _sync_all_reports(self, *, include_exptech=False, log_changes=True):
+        cwa_reports, errors, cwa_ok = await self._fetch_cwa_reports()
+        providers_ok = {"cwa"} if cwa_ok else set()
 
         exptech_reports = []
         if include_exptech:
@@ -382,9 +428,10 @@ class EarthquakeRevisionAlertCog(commands.Cog):
             raise RuntimeError("回應 success=false")
         return data.get("records", {}).get("Earthquake", [])
 
-    async def _fetch_exptech_reports(self):
+    async def _fetch_exptech_reports(self, limit=EXPTECH_FULL_LIMIT):
         failures = []
-        for url in EXPTECH_ENDPOINTS:
+        for host in EXPTECH_REPORT_HOSTS:
+            url = f"{host}/api/v2/eq/report?limit={limit}"
             try:
                 async with self.bot.session.get(url) as response:
                     if response.status != 200:
@@ -411,6 +458,12 @@ class EarthquakeRevisionAlertCog(commands.Cog):
                 SELECT snapshot_json FROM earthquake_reports
                 WHERE source = ? AND earthquake_no = ?
             """, (source, storage_key)).fetchone()
+            exptech_row = None
+            if old_row is None:
+                exptech_row = connection.execute("""
+                    SELECT snapshot_json, report_json FROM earthquake_reports
+                    WHERE source = ? AND earthquake_no = ?
+                """, (EXPTECH_SOURCE, event_key)).fetchone()
             connection.execute("""
                 INSERT INTO earthquake_reports
                     (source, earthquake_no, origin_time, snapshot_json, report_json, synced_at)
@@ -431,7 +484,26 @@ class EarthquakeRevisionAlertCog(commands.Cog):
                 )
 
         if old_row is None:
-            return None
+            # ExpTech 串流可能比 CWA 開放資料更早拿到同一份報告；CWA 補上時仍要比對來源差異。
+            if exptech_row is None:
+                return None
+            exptech_snapshot = self._normalize_snapshot(json.loads(exptech_row[0]))
+            if exptech_snapshot == snapshot:
+                return None
+            exptech_report = json.loads(exptech_row[1])
+            change = self._make_change(
+                event_key=event_key,
+                earthquake_no=display_no,
+                kind="difference",
+                provider="exptech",
+                old=snapshot,
+                new=exptech_snapshot,
+                web=self._exptech_report_url(str(exptech_report.get("id", ""))),
+                old_source="CWA",
+                new_source="ExpTech v2",
+            )
+            self._record_change(change)
+            return change
         old_snapshot = self._normalize_snapshot(json.loads(old_row[0]))
         if old_snapshot == snapshot:
             return None
@@ -571,26 +643,9 @@ class EarthquakeRevisionAlertCog(commands.Cog):
                 self._exptech_claimed_event_keys.add(event_key)
                 return event_key, exists is not None
 
-            origin = self._parse_origin_time(snapshot["origin_time"])
-            lat = self._float(snapshot["latitude"])
-            lon = self._float(snapshot["longitude"])
-            candidates = []
-            if origin is not None and lat is not None and lon is not None:
-                for event_key, candidate_json in connection.execute("""
-                    SELECT event_key, snapshot_json FROM earthquake_event_state
-                    WHERE earthquake_no LIKE '%000'
-                """):
-                    candidate = self._normalize_snapshot(json.loads(candidate_json))
-                    candidate_time = self._parse_origin_time(candidate["origin_time"])
-                    candidate_lat = self._float(candidate["latitude"])
-                    candidate_lon = self._float(candidate["longitude"])
-                    if None in (candidate_time, candidate_lat, candidate_lon):
-                        continue
-                    seconds = abs((origin - candidate_time).total_seconds())
-                    distance = self._distance_km(lat, lon, candidate_lat, candidate_lon)
-                    claimed = getattr(self, "_exptech_claimed_event_keys", set())
-                    if seconds <= LOCAL_MATCH_SECONDS and distance <= LOCAL_MATCH_KM and event_key not in claimed:
-                        candidates.append(event_key)
+            candidates = self._local_candidates(
+                connection, snapshot, getattr(self, "_exptech_claimed_event_keys", set())
+            )
             if len(candidates) == 1:
                 self._exptech_claimed_event_keys = getattr(self, "_exptech_claimed_event_keys", set())
                 self._exptech_claimed_event_keys.add(candidates[0])
@@ -605,6 +660,45 @@ class EarthquakeRevisionAlertCog(commands.Cog):
             self._exptech_claimed_event_keys = getattr(self, "_exptech_claimed_event_keys", set())
             self._exptech_claimed_event_keys.add(event_key)
             return event_key, False
+
+    def _local_candidates(self, connection, snapshot, claimed=frozenset()):
+        origin = self._parse_origin_time(snapshot["origin_time"])
+        lat = self._float(snapshot["latitude"])
+        lon = self._float(snapshot["longitude"])
+        candidates = []
+        if origin is None or lat is None or lon is None:
+            return candidates
+        for event_key, candidate_json in connection.execute("""
+            SELECT event_key, snapshot_json FROM earthquake_event_state
+            WHERE earthquake_no LIKE '%000'
+        """):
+            candidate = self._normalize_snapshot(json.loads(candidate_json))
+            candidate_time = self._parse_origin_time(candidate["origin_time"])
+            candidate_lat = self._float(candidate["latitude"])
+            candidate_lon = self._float(candidate["longitude"])
+            if None in (candidate_time, candidate_lat, candidate_lon):
+                continue
+            seconds = abs((origin - candidate_time).total_seconds())
+            distance = self._distance_km(lat, lon, candidate_lat, candidate_lon)
+            if seconds <= LOCAL_MATCH_SECONDS and distance <= LOCAL_MATCH_KM and event_key not in claimed:
+                candidates.append(event_key)
+        return candidates
+
+    def _exptech_alias_exists(self, provider_id):
+        with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+            return connection.execute("""
+                SELECT 1 FROM earthquake_event_aliases
+                WHERE provider = 'exptech' AND provider_event_id = ?
+            """, (provider_id,)).fetchone() is not None
+
+    def _has_cwa_counterpart(self, report):
+        display_no = str(report.get("id", "")).split("-")[0]
+        with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+            if not display_no.endswith("000"):
+                return connection.execute("""
+                    SELECT 1 FROM earthquake_reports WHERE source = ? AND earthquake_no = ?
+                """, (API_DATASETS[0], display_no)).fetchone() is not None
+            return bool(self._local_candidates(connection, self._exptech_snapshot(report)))
 
     @staticmethod
     def _canonical_cwa_key(source, storage_key, display_no):
@@ -697,8 +791,18 @@ class EarthquakeRevisionAlertCog(commands.Cog):
             0: "0級", 1: "1級", 2: "2級", 3: "3級", 4: "4級",
             5: "5弱", 6: "5強", 7: "6弱", 8: "6強", 9: "7級",
         }
+        raw_intensity = report.get("int")
+        if raw_intensity is None and isinstance(report.get("list"), dict):
+            # eq.report.v1 不含全國最大震度 int，需由各縣市 int 取最大值。
+            county_values = []
+            for county in report["list"].values():
+                try:
+                    county_values.append(int(county.get("int")))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+            raw_intensity = max(county_values) if county_values else None
         try:
-            intensity = intensity_map.get(int(report.get("int")), "未提供")
+            intensity = intensity_map.get(int(raw_intensity), "未提供")
         except (TypeError, ValueError):
             intensity = "未提供"
         return EarthquakeRevisionAlertCog._normalize_snapshot({
@@ -791,6 +895,201 @@ class EarthquakeRevisionAlertCog(commands.Cog):
             return None
         report_id = f"{parts[0]}-{parts[2]}-{parts[3]}"
         return f"https://www.cwa.gov.tw/V8/C/E/EQ/EQ{report_id}.html"
+
+    # ── ExpTech eq.report.v1 即時串流 ────────────────────────────────────
+
+    async def _exptech_stream_loop(self):
+        """Hold the report SSE stream open while any guild uses ExpTech."""
+        delay = 3.0
+        failures = 0
+        host_index = 0
+        while True:
+            if not self._any_guild_uses_exptech():
+                await asyncio.sleep(EXPTECH_STREAM_DISABLED_CHECK)
+                continue
+            url = EXPTECH_STREAM_URLS[host_index % len(EXPTECH_STREAM_URLS)]
+            opened = clock.monotonic()
+            try:
+                outcome = await self._consume_exptech_stream(url)
+                if outcome == "disabled":
+                    logging.info("🔌 [地震報告更新] 已無伺服器啟用 ExpTech v2，關閉報告串流。")
+                    continue
+                reason = "伺服器關閉連線"
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                reason = "超過 90 秒未收到資料"
+            except Exception as error:
+                reason = f"{type(error).__name__}: {error}"
+            if clock.monotonic() - opened >= 120:
+                delay, failures = 3.0, 0
+            else:
+                failures += 1
+                delay = min(delay * 2, 60.0)
+                if failures % 3 == 0:
+                    host_index += 1
+            logging.warning(
+                "⚠️ [地震報告更新] ExpTech 報告串流中斷（%s），%.0f 秒後重連。", reason, delay
+            )
+            await asyncio.sleep(delay)
+
+    async def _consume_exptech_stream(self, url):
+        timeout = aiohttp.ClientTimeout(
+            total=None, connect=15, sock_read=EXPTECH_STREAM_IDLE_TIMEOUT
+        )
+        headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+        async with self.bot.session.get(url, timeout=timeout, headers=headers) as response:
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            logging.info("🔌 [地震報告更新] 已連線 ExpTech 報告串流 %s", url.split("/")[2])
+            buffer = b""
+            event, data_lines = "message", []
+            async for chunk in response.content.iter_any():
+                buffer += chunk
+                if len(buffer) > EXPTECH_STREAM_MAX_BUFFER:
+                    raise RuntimeError("單一事件過大")
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", "replace").rstrip("\r")
+                    if not line:
+                        if data_lines:
+                            if not self._any_guild_uses_exptech():
+                                return "disabled"
+                            self._stream_queue.put_nowait((event, "\n".join(data_lines)))
+                        event, data_lines = "message", []
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    field, _, value = line.partition(":")
+                    value = value[1:] if value.startswith(" ") else value
+                    if field == "event":
+                        event = value
+                    elif field == "data":
+                        data_lines.append(value)
+        return "closed"
+
+    async def _exptech_stream_worker(self):
+        """Process stream events in order without stalling the SSE reader."""
+        while True:
+            event, data = await self._stream_queue.get()
+            try:
+                if event == "info":
+                    # 串流不補發斷線期間的報告；依文件在每次（重新）連線時用 HTTP API 補齊。
+                    await self._exptech_catch_up()
+                else:
+                    payload = self._decode_stream_payload(data)
+                    if payload is None:
+                        logging.warning("⚠️ [地震報告更新] 無法解析 ExpTech 串流事件 %s。", event)
+                    else:
+                        await self._handle_exptech_message(payload.get("reason"), payload.get("data"))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception("❌ [地震報告更新] 處理 ExpTech 串流事件失敗")
+
+    @staticmethod
+    def _decode_stream_payload(data):
+        """Decode `data`: base64 of gzip-compressed JSON (plain JSON tolerated)."""
+        try:
+            payload = json.loads(gzip.decompress(base64.b64decode(data)).decode("utf-8"))
+        except (ValueError, OSError, EOFError):
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                return None
+        return payload if isinstance(payload, dict) else None
+
+    async def _exptech_catch_up(self):
+        try:
+            reports = await self._fetch_exptech_reports(limit=EXPTECH_CATCHUP_LIMIT)
+        except Exception as error:
+            logging.warning("⚠️ [地震報告更新] ExpTech 串流重連補齊失敗：%s", error)
+            return
+        for report in sorted(reports, key=lambda item: item.get("time") or 0):
+            await self._handle_exptech_message(None, report)
+
+    async def _handle_exptech_message(self, reason, report):
+        """Route one ExpTech report version; ``reason`` None means HTTP catch-up."""
+        if not isinstance(report, dict) or not report.get("id"):
+            return
+        try:
+            reason = None if reason is None else int(reason)
+        except (TypeError, ValueError):
+            reason = None
+        if reason == EXPTECH_REASON_REALTIME:
+            return
+        provider_id = str(report["id"])
+
+        if self._exptech_alias_exists(provider_id):
+            # 已知報告的新資料庫版本：後到的內容取代先前內容，立即比對並推送修訂。
+            changes = await self._apply_exptech_reports([report])
+            await self._deliver_changes(changes)
+            return
+
+        age = self._report_age_seconds(report)
+        if reason not in EXPTECH_REASON_FRESH and age is not None and age > EXPTECH_BACKFILL_ALERT_SECONDS:
+            # reason 3（定期維護）與補齊資料多半是舊報告：只建立基準，不推送。
+            await self._apply_exptech_reports([report])
+            return
+
+        self._pending_exptech[provider_id] = (report, clock.monotonic())
+        await self._process_pending_exptech()
+
+    async def _apply_exptech_reports(self, reports):
+        changes = []
+        async with self._database_lock:
+            self._exptech_claimed_event_keys = set()
+            for report in reports:
+                change = self._upsert_exptech_report(report)
+                if change:
+                    changes.append(change)
+        return changes
+
+    async def _process_pending_exptech(self):
+        """Store new ExpTech reports once CWA open data has the same event.
+
+        Matching against CWA first keeps source differences (and small-area
+        event linking) working even though the stream usually beats CWA.
+        """
+        async with self._sync_cycle_lock:
+            if not self._pending_exptech:
+                return
+            cwa_reports, _errors, _cwa_ok = await self._fetch_cwa_reports()
+            changes = []
+            async with self._database_lock:
+                for source, cwa_report in cwa_reports:
+                    change = self._upsert_cwa_report(source, cwa_report)
+                    if change:
+                        changes.append(change)
+            now = clock.monotonic()
+            ready = []
+            for provider_id, (report, since) in list(self._pending_exptech.items()):
+                if self._has_cwa_counterpart(report) or now - since >= EXPTECH_CWA_WAIT_SECONDS:
+                    ready.append(report)
+                    del self._pending_exptech[provider_id]
+            ready.sort(key=lambda item: item.get("time") or 0)
+            changes.extend(await self._apply_exptech_reports(ready))
+            await self._deliver_changes(changes)
+
+    async def _deliver_changes(self, changes):
+        changes = self._unique_changes(changes)
+        if not changes:
+            return
+        changes.sort(key=lambda item: self._origin_sort_key(item["new"]["origin_time"]))
+        logging.info(
+            "📝 [地震報告更新] 即時偵測到 %d 筆變動（來源差異 %d、修訂 %d）。",
+            len(changes),
+            sum(item["kind"] == "difference" for item in changes),
+            sum(item["kind"] == "revision" for item in changes),
+        )
+        await self._send_revision_alerts(changes)
+
+    @staticmethod
+    def _report_age_seconds(report):
+        try:
+            return clock.time() - float(report.get("time")) / 1000
+        except (TypeError, ValueError):
+            return None
 
     @staticmethod
     def _make_change(

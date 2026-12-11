@@ -620,7 +620,8 @@ class EarthquakeRevisionSettingsView(discord.ui.View):
             title="`📝` 地震報告更新推送設定",
             description=(
                 "每天上午 8 點與下午 8 點同步地震報告。CWA API 固定啟用；"
-                "可額外啟用 ExpTech v2 比對開放資料未及時反映的數值。"
+                "可額外啟用 ExpTech v2 比對開放資料未及時反映的數值，"
+                "啟用後會透過 ExpTech 即時串流在報告更新時立即推送。"
             ),
             color=0x3A3A44,
         )
